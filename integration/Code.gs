@@ -24,10 +24,19 @@ function doPost(event) {
     requirePass_(
       request && (request.action === 'students' || request.action === 'createPass' || request.action === 'studentPasses'
         || request.action === 'searchPasses' || request.action === 'consumePass'
-        || ['teacherLogin', 'teacherSession', 'teacherLogout', 'teacherStudents', 'teacherPasses'].includes(request.action)),
+        || ['teacherLogin', 'teacherSession', 'teacherLogout', 'teacherStudents', 'teacherPasses', 'studentLogin', 'studentSession', 'studentLogout'].includes(request.action)),
       'Неизвестная операция.'
     );
     const book = SpreadsheetApp.openById(PASS_SPREADSHEET_ID);
+    if (request.action === 'studentLogin') return passResponse_(Object.assign({ ok: true }, loginStudent_(book, request.code)));
+    if (request.action === 'studentSession' || request.action === 'studentLogout') {
+      const session = requireStudentSession_(book, request.token);
+      if (request.action === 'studentLogout') {
+        PropertiesService.getScriptProperties().deleteProperty(studentSessionKey_(request.token));
+        return passResponse_({ ok: true });
+      }
+      return passResponse_({ ok: true, student: session.student, expiresAt: session.expiresAt });
+    }
     if (request.action === 'teacherLogin') {
       return passResponse_(Object.assign({ ok: true }, loginTeacher_(book, request.code)));
     }
@@ -62,7 +71,11 @@ function doPost(event) {
       return passResponse_(Object.assign({ ok: true }, consumePass_(book, request)));
     }
     if (request.action === 'studentPasses') {
-      const result = readStudentPasses_(book, request);
+      const session = requireStudentSession_(book, request.token);
+      requirePass_((request.studentId === undefined || request.studentId === session.student.studentId)
+        && (request.className === undefined || request.className === session.student.className),
+        'Нет доступа к пропускам другого ученика.', 'FORBIDDEN');
+      const result = readStudentPasses_(book, session.student);
       const response = { ok: true, passes: result.passes };
       if (result.warnings.length) response.warnings = result.warnings;
       return passResponse_(response);
@@ -589,6 +602,68 @@ function requireTeacherSession_(book, token) {
   if (!valid) {
     cache.remove('teacher-session:' + token);
     failPass_('Доступ изменён. Введите код ещё раз.', 'UNAUTHORIZED');
+  }
+  return session;
+}
+
+
+// Pupil codes stay in the private sheet. Remembered access uses an opaque token;
+// only its SHA-256 digest is kept in ScriptProperties. Cache eviction cannot log
+// the pupil out. A changed code/name/class or deleted pupil revokes access.
+const STUDENT_SESSION_MS = 90 * 24 * 60 * 60 * 1000;
+function studentSessionKey_(token) { return 'student-session:' + teacherCodeHash_(token); }
+function loginStudent_(book, code) {
+  const lock = LockService.getScriptLock();
+  requirePass_(lock.tryLock(10000), 'Сервис занят. Повторите вход.');
+  try {
+    const cache = CacheService.getScriptCache();
+    const limitKey = 'student-login-failures:' + Math.floor(Date.now() / 60000);
+    const failures = Number(cache.get(limitKey) || 0);
+    requirePass_(failures < 30, 'Слишком много попыток. Повторите через минуту.', 'RATE_LIMITED');
+    const normalized = typeof code === 'string' ? code.trim().toUpperCase() : '';
+    if (!/^[A-Z0-9]{5}$/.test(normalized)) {
+      cache.put(limitKey, String(failures + 1), 120);
+      failPass_('Неверный код ученика.', 'INVALID_CODE');
+    }
+    const students = readStudents_(book, true);
+    const data = getSheetData_(book, 'Доступ учеников', ['Класс', 'ФИО ученика', 'Пароль', 'studentId']);
+    const row = data.rows.find(row => String(row[data.columns['Пароль']]).trim().toUpperCase() === normalized);
+    const student = row && students.find(student => student.studentId === Number(row[data.columns.studentId]));
+    if (!student) {
+      cache.put(limitKey, String(failures + 1), 120);
+      failPass_('Неверный код ученика.', 'INVALID_CODE');
+    }
+    const properties = PropertiesService.getScriptProperties();
+    const existing = properties.getProperties();
+    Object.keys(existing).filter(key => key.indexOf('student-session:') === 0).forEach(key => {
+      let value;
+      try { value = JSON.parse(existing[key]); } catch (error) { value = null; }
+      if (!value || value.expiresAt <= Date.now()) properties.deleteProperty(key);
+    });
+    const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+    const expiresAt = Date.now() + STUDENT_SESSION_MS;
+    properties.setProperty(studentSessionKey_(token), JSON.stringify({
+      student: student, codeHash: teacherCodeHash_(normalized), expiresAt: expiresAt
+    }));
+    return { student: student, token: token, expiresAt: expiresAt };
+  } finally { lock.releaseLock(); }
+}
+function requireStudentSession_(book, token) {
+  requirePass_(typeof token === 'string' && /^[a-f0-9]{64}$/.test(token),
+    'Введите код ученика для входа.', 'UNAUTHORIZED');
+  const properties = PropertiesService.getScriptProperties();
+  let session;
+  try { session = JSON.parse(properties.getProperty(studentSessionKey_(token))); } catch (error) { session = null; }
+  requirePass_(session && session.student && session.expiresAt > Date.now(),
+    'Сеанс завершён. Введите код ученика ещё раз.', 'UNAUTHORIZED');
+  const students = readStudents_(book);
+  const student = students.find(student => student.studentId === session.student.studentId
+    && student.studentName === session.student.studentName && student.className === session.student.className);
+  const data = getSheetData_(book, 'Доступ учеников', ['Пароль', 'studentId']);
+  const row = data.rows.find(row => Number(row[data.columns.studentId]) === session.student.studentId);
+  if (!student || !row || teacherCodeHash_(String(row[data.columns['Пароль']]).trim().toUpperCase()) !== session.codeHash) {
+    properties.deleteProperty(studentSessionKey_(token));
+    failPass_('Доступ изменён. Введите код ученика ещё раз.', 'UNAUTHORIZED');
   }
   return session;
 }

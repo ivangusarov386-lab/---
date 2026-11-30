@@ -78,7 +78,7 @@ test('reordered columns are mapped by name', () => {
 });
 
 function readPasses(api, studentId = 1, className = '9А') {
-  return api.request({ action: 'studentPasses', studentId, className });
+  return api.request({ action: 'studentPasses', studentId, className, token: api.studentToken(studentId) });
 }
 test('studentPasses is read-only and initially empty', () => {
   const api = fixture();

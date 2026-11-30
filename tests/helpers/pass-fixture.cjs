@@ -101,6 +101,8 @@ function fixture(options = {}) {
     Date: TestDate,
     PropertiesService: { getScriptProperties: () => ({
       getProperty: key => properties.get(key) ?? null,
+      getProperties: () => Object.fromEntries(properties),
+      deleteProperty: key => properties.delete(key),
       setProperty: (key, value) => { assert(held, 'ID allocation must hold the script lock'); properties.set(key, value); }
     }) },
     CacheService: { getScriptCache: () => ({
@@ -157,6 +159,16 @@ function fixture(options = {}) {
     rows,
     access: accessRows,
     properties,
+    studentToken(id = 1) {
+      const token = 'b'.repeat(62) + Number(id).toString(16).padStart(2, '0');
+      const columns = Object.fromEntries((accessRows?.[0] || []).map((name, i) => [name, i]));
+      const row = accessRows?.slice(1).find(row => row[columns.studentId] === id);
+      properties.set('student-session:' + hash(token), JSON.stringify({
+        student: { studentId: id, studentName: row?.[columns['ФИО ученика']], className: String(row?.[columns['Класс']] || '').replace(/\s+/g, '').toUpperCase() },
+        codeHash: hash(row?.[columns['Пароль']] || ''), expiresAt: now + 90 * 86400000
+      }));
+      return token;
+    },
     filterCriteria,
     get filterWidth() { return filterWidth; },
     teacherRows,

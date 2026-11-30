@@ -1,6 +1,7 @@
 from playwright.sync_api import sync_playwright, expect
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 OUTPUT = Path(os.environ.get('TEST_ARTIFACTS', '/tmp/teacher-auth-artifacts'))
@@ -10,6 +11,7 @@ with sync_playwright() as p:
     browser = p.chromium.launch(headless=True, executable_path=os.environ.get('CHROMIUM_PATH', '/usr/bin/chromium'), args=['--no-sandbox'])
     context = browser.new_context(viewport={'width':1280, 'height':900})
     page = context.new_page()
+    page.clock.set_fixed_time(datetime(2026, 11, 27, 11, 0, tzinfo=timezone.utc))
     errors=[]
     page.on('pageerror', lambda error: errors.append(str(error)))
     def api(data):
@@ -57,9 +59,11 @@ with sync_playwright() as p:
     assert len(saved['rows']) == 2
     stored=json.loads(saved['rows'][1][11])
     assert stored['studentName']=='Проверочный Ученик' and stored['className']=='9Ц'
-    # Anonymous creation is refused and an existing student client can still read this exact QR.
+    # Anonymous creation/readback is refused; a pupil session reads the same original QR.
     assert api({'action':'createPass','pass':stored})['code']=='UNAUTHORIZED'
-    assert api({'action':'studentPasses','studentId':stored['studentId'],'className':'9Ц'})['passes'][0]['qrPayload']==saved['rows'][1][11]
+    assert api({'action':'studentPasses','studentId':stored['studentId'],'className':'9Ц'})['code']=='UNAUTHORIZED'
+    pupil=api({'action':'studentLogin','code':'STU43'})
+    assert api({'action':'studentPasses','token':pupil['token'],'studentId':stored['studentId'],'className':'9Ц'})['passes'][0]['qrPayload']==saved['rows'][1][11]
     page.get_by_role('button', name='Закрыть', exact=True).click()
     page.reload()
     expect(page.locator('#teacher-name')).to_have_text('Проверочный Учитель')
