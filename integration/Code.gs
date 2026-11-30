@@ -23,10 +23,35 @@ function doPost(event) {
     }
     requirePass_(
       request && (request.action === 'students' || request.action === 'createPass' || request.action === 'studentPasses'
-        || request.action === 'searchPasses' || request.action === 'consumePass'),
+        || request.action === 'searchPasses' || request.action === 'consumePass'
+        || ['teacherLogin', 'teacherSession', 'teacherLogout', 'teacherStudents', 'teacherPasses'].includes(request.action)),
       'Неизвестная операция.'
     );
     const book = SpreadsheetApp.openById(PASS_SPREADSHEET_ID);
+    if (request.action === 'teacherLogin') {
+      return passResponse_(Object.assign({ ok: true }, loginTeacher_(book, request.code)));
+    }
+    if (request.action.indexOf('teacher') === 0 || request.action === 'createPass') {
+      const session = requireTeacherSession_(book, request.token);
+      if (request.action === 'teacherLogout') {
+        CacheService.getScriptCache().remove('teacher-session:' + request.token);
+        return passResponse_({ ok: true });
+      }
+      if (request.action === 'teacherSession') {
+        return passResponse_({ ok: true, teacher: session.teacher });
+      }
+      if (request.action === 'teacherStudents') {
+        return passResponse_({ ok: true, students: readStudents_(book).filter(student =>
+          normalizeClass_(student.className) === session.teacher.className) });
+      }
+      const className = request.action === 'createPass' ? request.pass && request.pass.className : request.className;
+      requirePass_(normalizeClass_(className) === session.teacher.className,
+        'Нет доступа к этому классу.', 'FORBIDDEN');
+      if (request.action === 'teacherPasses') {
+        const result = readStudentPasses_(book, request);
+        return passResponse_({ ok: true, passes: result.passes, warnings: result.warnings });
+      }
+    }
     if (request.action === 'students') {
       return passResponse_({ ok: true, students: readStudents_(book) });
     }
@@ -394,4 +419,109 @@ function failPass_(message, code) {
   error.passMessage = message;
   error.passCode = code;
   throw error;
+}
+
+
+// Teacher access codes stay in the private spreadsheet. Only an opaque session token
+// is returned to the browser. Legacy student and gate-reader endpoints remain available.
+const TEACHER_SESSION_SECONDS = 6 * 60 * 60;
+
+function normalizeClass_(value) {
+  return typeof value === 'string' ? value.normalize('NFKC').replace(/\s+/g, '').toUpperCase() : '';
+}
+
+function teacherCodeHash_(code) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, code)
+    .map(value => ('0' + ((value + 256) % 256).toString(16)).slice(-2)).join('');
+}
+
+function readTeacherAccounts_(book) {
+  const data = getSheetData_(book, 'Учителя', ['Класс', 'ФИО учителя', 'Пароль']);
+  const codes = new Set();
+  return data.rows.filter(row => row.some(value => value !== '')).map(row => {
+    const className = normalizeClass_(row[data.columns['Класс']]);
+    const fullName = String(row[data.columns['ФИО учителя']]).trim();
+    const code = String(row[data.columns['Пароль']]).trim().toUpperCase();
+    requirePass_(className && className.length <= 30 && fullName && fullName.length <= 200 &&
+      /^[A-Z0-9]{5}$/.test(code) && !codes.has(code), 'Проверьте классы, ФИО и уникальные пятисимвольные коды на листе Учителя.');
+    codes.add(code);
+    return { className: className, fullName: fullName, codeHash: teacherCodeHash_(code) };
+  });
+}
+
+function loginTeacher_(book, code) {
+  const lock = LockService.getScriptLock();
+  requirePass_(lock.tryLock(10000), 'Сервис занят. Повторите вход.');
+  try {
+    const cache = CacheService.getScriptCache();
+    const limitKey = 'teacher-login-failures:' + Math.floor(Date.now() / 60000);
+    const failures = Number(cache.get(limitKey) || 0);
+    requirePass_(failures < 15, 'Слишком много попыток. Повторите вход через минуту.', 'RATE_LIMITED');
+    const normalized = typeof code === 'string' ? code.trim().toUpperCase() : '';
+    const account = /^[A-Z0-9]{5}$/.test(normalized) && readTeacherAccounts_(book)
+      .find(teacher => teacher.codeHash === teacherCodeHash_(normalized));
+    if (!account) {
+      cache.put(limitKey, String(failures + 1), 120);
+      failPass_('Неверный код учителя.', 'INVALID_CODE');
+    }
+    syncAccessStudents_(book, account.className);
+    const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+    const teacher = { fullName: account.fullName, className: account.className };
+    cache.put('teacher-session:' + token, JSON.stringify({
+      teacher: teacher, codeHash: account.codeHash,
+      expiresAt: Date.now() + TEACHER_SESSION_SECONDS * 1000
+    }), TEACHER_SESSION_SECONDS);
+    return { token: token, teacher: teacher };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function requireTeacherSession_(book, token) {
+  requirePass_(typeof token === 'string' && /^[a-f0-9]{64}$/i.test(token),
+    'Введите код учителя для входа.', 'UNAUTHORIZED');
+  const cache = CacheService.getScriptCache();
+  const stored = cache.get('teacher-session:' + token);
+  let session;
+  try { session = stored && JSON.parse(stored); } catch (error) { session = null; }
+  requirePass_(session && session.expiresAt > Date.now(), 'Сеанс завершён. Введите код ещё раз.', 'UNAUTHORIZED');
+  const valid = readTeacherAccounts_(book).some(account => account.fullName === session.teacher.fullName &&
+    account.className === session.teacher.className && account.codeHash === session.codeHash);
+  if (!valid) {
+    cache.remove('teacher-session:' + token);
+    failPass_('Доступ изменён. Введите код ещё раз.', 'UNAUTHORIZED');
+  }
+  return session;
+}
+
+// Preserve permanent student IDs and existing passes when importing access sheets.
+// Called while holding the script lock, so concurrent logins cannot create duplicates.
+function syncAccessStudents_(book, className) {
+  const access = getSheetData_(book, 'Доступ учеников', ['Класс', 'ФИО ученика', 'Пароль']);
+  const students = access.rows.filter(row => row.some(value => value !== '')).map(row => ({
+    className: normalizeClass_(row[access.columns['Класс']]),
+    studentName: String(row[access.columns['ФИО ученика']]).trim(),
+    code: String(row[access.columns['Пароль']]).trim().toUpperCase()
+  }));
+  const selected = students.filter(student => student.className === className);
+  requirePass_(selected.every(student => student.studentName && student.studentName.length <= 200 &&
+    /^[A-Z0-9]{5}$/.test(student.code)), 'Проверьте ФИО и пятисимвольные коды на листе Доступ учеников.');
+  let rosterSheet = book.getSheetByName('Ученики');
+  if (!rosterSheet) {
+    rosterSheet = book.insertSheet('Ученики');
+    rosterSheet.getRange(1, 1, 1, 3).setValues([['studentId', 'studentName', 'className']]);
+  }
+  const data = getSheetData_(book, 'Ученики', ['studentId', 'studentName', 'className']);
+  const roster = readStudents_(book);
+  let nextId = roster.reduce((max, student) => Math.max(max, student.studentId), 0) + 1;
+  selected.forEach(student => {
+    const existing = roster.find(row => normalizeClass_(row.className) === className && row.studentName === student.studentName);
+    if (existing) return;
+    const record = { studentId: nextId++, studentName: student.studentName, className: className };
+    data.sheet.getRange(data.sheet.getLastRow() + 1, 1, 1, data.headers.length).setValues([
+      data.headers.map(field => Object.prototype.hasOwnProperty.call(record, field) ? record[field] : '')
+    ]);
+    roster.push(record);
+  });
+  SpreadsheetApp.flush();
 }
