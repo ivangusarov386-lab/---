@@ -26,13 +26,25 @@ function fixture(options = {}) {
   const triggers = [];
   const rows = [options.headers || [...headers]];
   const teacherRows = options.teachers || [['Класс', 'ФИО учителя', 'Пароль'], ['9А', 'Тестовый Учитель', 'TST42']];
-  const accessRows = options.access || [['Класс', 'ФИО ученика', 'Пароль']];
-  const roster = options.roster || [['studentId', 'studentName', 'className'], [1, example.studentName, '9А'], [2, 'Васильева София', '9А']];
+  const accessRows = Object.hasOwn(options, 'access') ? options.access : [
+    ['Класс', 'ФИО ученика', 'Пароль', 'studentId'],
+    ['9А', example.studentName, 'STU41', 1], ['9А', 'Васильева София', 'STU42', 2]
+  ];
+  const properties = new Map(options.noSequence ? [] : [['student-id-sequence:1YXDgWlNFhS4ONq7qlo33HgIgG4rYoFKYmotsLh5cxnY', String(options.sequence ?? 2)]]);
   const token = 'a'.repeat(64);
   const hash = code => crypto.createHash('sha256').update(code).digest('hex');
   const cache = new Map([[ 'teacher-session:' + token, JSON.stringify({
     teacher: { fullName: 'Тестовый Учитель', className: '9А' }, codeHash: hash('TST42'), expiresAt: now + 21600000
   }) ]]);
+  let filterWidth = options.filterWidth || 0;
+  let filterHeight = 2;
+  const filterCriteria = new Map(filterWidth ? [[1, { condition: 'sample filter' }]] : []);
+  const filter = {
+    getRange: () => ({ getRow: () => 1, getColumn: () => 1, getLastColumn: () => filterWidth, getLastRow: () => filterHeight }),
+    getColumnFilterCriteria: column => filterCriteria.get(column) || null,
+    remove() { assert(held); filterCriteria.clear(); },
+    setColumnFilterCriteria(column, value) { filterCriteria.set(column, value); return this; }
+  };
   function sheet(values) {
     return {
       getDataRange: () => ({
@@ -41,6 +53,7 @@ function fixture(options = {}) {
         )
       }),
       getLastRow: () => values.length,
+      getFilter: () => values === accessRows && filterWidth ? filter : null,
       getSheetId: () => 123,
       deleteRow(rowNumber) {
         assert(held);
@@ -49,6 +62,9 @@ function fixture(options = {}) {
       },
       getRange(row, column, count = 1, width = 1) {
         return {
+          createFilter() { assert(held); filterWidth = width; filterHeight = count; return filter; },
+          setValue(value) { this.setValues([[value]]); },
+          getValue() { return values[row - 1]?.[column - 1] ?? ''; },
           setValues(records) {
             assert(held, 'A write must hold the script lock');
             for (let r = 0; r < records.length; r++) {
@@ -71,9 +87,9 @@ function fixture(options = {}) {
     getSpreadsheetTimeZone: () => 'UTC',
     setSpreadsheetTimeZone: zone => assert.equal(zone, 'Europe/Moscow'),
     getSheetByName(name) {
-      if (name === 'Ученики') return sheet(roster);
+      assert.notEqual(name, 'Ученики', 'The deleted roster must never be read or recreated');
       if (name === 'Учителя') return sheet(teacherRows);
-      if (name === 'Доступ учеников') return sheet(accessRows);
+      if (name === 'Доступ учеников') return accessRows && sheet(accessRows);
       if (name === 'Пропуска') return sheet(rows);
       return null;
     }
@@ -83,6 +99,10 @@ function fixture(options = {}) {
   }
   const context = vm.createContext({
     Date: TestDate,
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: key => properties.get(key) ?? null,
+      setProperty: (key, value) => { assert(held, 'ID allocation must hold the script lock'); properties.set(key, value); }
+    }) },
     CacheService: { getScriptCache: () => ({
       get: key => cache.get(key) || null,
       put: (key, value) => cache.set(key, value),
@@ -135,7 +155,10 @@ function fixture(options = {}) {
   vm.runInContext(source, context);
   return {
     rows,
-    roster,
+    access: accessRows,
+    properties,
+    filterCriteria,
+    get filterWidth() { return filterWidth; },
     teacherRows,
     token,
     triggers,

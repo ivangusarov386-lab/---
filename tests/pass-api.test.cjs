@@ -372,7 +372,7 @@ test('teacher roster, pass creation and pass readback are bound to the teacher c
   assert.equal(api.rows.length, 2);
   // A second login preserves the stable ID and creates no duplicate roster row.
   api.request({ action: 'teacherLogin', code: 'TST43' });
-  assert.equal(api.roster.length, 4);
+  assert.equal(api.access.length, 2);
 });
 
 test('teacher logout and a password change revoke existing sessions', () => {
@@ -396,4 +396,103 @@ test('repeated wrong login attempts are throttled and duplicate teacher codes ar
   assert.equal(api.request({ action: 'teacherLogin', code: 'TST42' }).ok, true);
   const duplicate = fixture({ teachers: [['Класс', 'ФИО учителя', 'Пароль'], ['9А', 'Учитель 1', 'TST42'], ['9Ц', 'Учитель 2', 'TST42']] });
   assert.equal(duplicate.request({ action: 'teacherLogin', code: 'TST42' }).ok, false);
+});
+
+test('three-column access sheet supplies students before login and never exposes passwords', () => {
+  const api = fixture({ noSequence: true, access: [
+    ['Класс', 'ФИО ученика', 'Пароль'], ['9ц', 'Проверочный Ученик', 'STU43']
+  ] });
+  const result = api.request({ action: 'students' });
+  assert.deepEqual(result, { ok: true, students: [{ studentId: 1, studentName: 'Проверочный Ученик', className: '9Ц' }] });
+  assert.equal(api.access[0][3], 'studentId');
+  assert.equal(api.access[1][3], 1);
+  assert.equal(api.releases, 1);
+  assert(!JSON.stringify(result).includes('STU43'));
+  assert.deepEqual(api.request({ action: 'students' }), result);
+  assert.equal(api.releases, 1, 'Steady-state reads do not need an allocation lock');
+});
+
+test('access sheet IDs follow rows through sorting and name, class and password edits', () => {
+  const api = fixture();
+  const original = api.request({ action: 'students' }).students;
+  api.access.splice(1, 2, api.access[2], api.access[1]);
+  api.access[2][0] = '9ц'; api.access[2][1] = 'Обновлённое ФИО'; api.access[2][2] = 'STU99';
+  assert.deepEqual(api.request({ action: 'students' }).students, [original[1], {
+    studentId: 1, studentName: 'Обновлённое ФИО', className: '9Ц'
+  }]);
+  api.access.splice(2, 1);
+  assert.deepEqual(api.request({ action: 'students' }).students, [original[1]]);
+});
+
+test('deleted pupil IDs are not reused after all their passes have been cleaned up', () => {
+  const api = fixture({ noSequence: true, access: [
+    ['Класс', 'ФИО ученика', 'Пароль'], ['9А', example.studentName, 'STU41']
+  ] });
+  assert.equal(api.request({ action: 'students' }).students[0].studentId, 1);
+  create(api);
+  api.setNow('2026-11-27T12:00:00Z');
+  api.cleanup();
+  assert.equal(api.rows.length, 1);
+  api.access.splice(1, 1, ['9А', 'Новый Ученик', 'STU42']);
+  const current = api.request({ action: 'students' }).students[0];
+  assert.equal(current.studentId, 2);
+  assert.equal(readPasses(api, 1).ok, false);
+});
+
+test('migration recovers IDs from original pass payloads and preserves the exact QR', () => {
+  const api = fixture({ noSequence: true, access: [
+    ['Пароль', 'ФИО ученика', 'Класс'],
+    ['STU42', 'Новый Ученик', '9А'], ['STU41', example.studentName, '9а']
+  ] });
+  const oldPass = { ...example, studentId: 26 };
+  const payload = JSON.stringify(oldPass, null, 2);
+  api.rows.push(headers.map(field => field === 'qrPayload' ? payload : oldPass[field] ?? ''));
+  const result = api.request({ action: 'students' });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.students.map(student => student.studentId), [27, 26]);
+  const readback = readPasses(api, 26);
+  assert.equal(readback.ok, true);
+  assert.equal(readback.passes[0].qrPayload, payload);
+  assert.equal(api.rows[1][headers.indexOf('qrPayload')], payload);
+  assert.equal(consume(api, { qrPayload: payload }).ok, true);
+});
+
+test('ambiguous historical IDs and invalid access rows stop migration without assigning IDs', () => {
+  const api = fixture({ access: [['Класс', 'ФИО ученика', 'Пароль'], ['9А', example.studentName, 'STU41']] });
+  for (const studentId of [25, 26]) {
+    const pass = { ...example, studentId };
+    api.rows.push(headers.map(field => field === 'qrPayload' ? JSON.stringify(pass) : pass[field] ?? ''));
+  }
+  assert.equal(api.request({ action: 'students' }).ok, false);
+  assert.equal(api.access[0].length, 3);
+  for (const access of [
+    [['Класс', 'ФИО ученика', 'Пароль'], ['9А', '', 'STU41']],
+    [['Класс', 'ФИО ученика', 'Пароль'], ['9А', 'Ученик 1', 'STU41'], ['9Ц', 'Ученик 2', 'STU41']],
+    [['Класс', 'ФИО ученика', 'Пароль', 'studentId'], ['9А', 'Ученик 1', 'STU41', 1], ['9Ц', 'Ученик 2', 'STU42', 1]],
+    null
+  ]) {
+    const invalid = fixture({ access });
+    assert.equal(invalid.request({ action: 'students' }).ok, false);
+    assert.equal(invalid.rows.length, 1);
+  }
+});
+
+test('an interrupted ID confirmation can be retried without changing the assigned ID', () => {
+  const api = fixture({ failFlush: true, access: [
+    ['Класс', 'ФИО ученика', 'Пароль'], ['9Ц', 'Проверочный Ученик', 'STU43']
+  ] });
+  assert.equal(api.request({ action: 'students' }).ok, false);
+  const assigned = api.access[1][3];
+  assert.equal(assigned, 3);
+  assert.equal(api.request({ action: 'students' }).students[0].studentId, assigned);
+});
+
+
+test('ID allocation extends the existing sheet filter and preserves its criteria', () => {
+  const api = fixture({ filterWidth: 3, access: [
+    ['Класс', 'ФИО ученика', 'Пароль'], ['9Ц', 'Проверочный Ученик', 'STU43']
+  ] });
+  assert.equal(api.request({ action: 'students' }).ok, true);
+  assert.equal(api.filterWidth, 4);
+  assert.deepEqual(api.filterCriteria.get(1), { condition: 'sample filter' });
 });
