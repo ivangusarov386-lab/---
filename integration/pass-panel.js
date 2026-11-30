@@ -9,7 +9,7 @@ let pendingExitPass = null;
 let passSending = false;
 
 function initializePasses() {
-  passStudents = P.map(p => ({ studentId: p.id + 1, studentName: p.name, className: '9А' }));
+  passStudents = [];
   try {
     passConnection.endpoint = localStorage.getItem('school-pass-endpoint') || DEFAULT_PASS_ENDPOINT;
     sessionStorage.removeItem('school-pass-teacher-key');
@@ -55,46 +55,14 @@ function validatePassConnection(connection) {
 
 async function requestPassApi(connection, action, pass) {
   validatePassConnection(connection);
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45000);
-  try {
-    const response = await fetch(connection.endpoint, {
-      method: 'POST',
-      credentials: 'omit',
-      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-      body: JSON.stringify(action === 'studentPasses'
-        ? { action, studentId: pass.studentId, className: pass.className }
-        : { action, pass }),
-      signal: controller.signal
-    });
-    if (!response.ok) throw new Error('Обработчик недоступен. Проверьте публикацию Google Apps Script.');
-    let result;
-    try {
-      result = await response.json();
-    } catch (error) {
-      throw new Error('Обработчик вернул неверный ответ. Проверьте адрес /exec и доступ веб-приложения.');
-    }
-    if (!result || result.ok !== true) {
-      if (result?.error === 'Проверьте ключ учителя.' ||
-          (action === 'studentPasses' && result?.error === 'Неизвестная операция.')) {
-        throw new Error('Обновите развертывание Google Apps Script по инструкции подключения.');
-      }
-      throw new Error(typeof result?.error === 'string' ? result.error : 'Таблица не подтвердила операцию.');
-    }
-    return result;
-  } catch (error) {
-    if (error.name === 'AbortError' || error instanceof TypeError) {
-      throw new Error('Ответ таблицы не получен. Проверьте соединение и повторите отправку. ID пропуска сохранён для повтора.');
-    }
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-  }
+  const operation = action === 'students' ? 'teacherStudents' : action === 'studentPasses' ? 'teacherPasses' : action;
+  return teacherRequest(operation, action === 'studentPasses'
+    ? { studentId: pass.studentId, className: pass.className } : { pass }, connection.endpoint);
 }
 
 async function connectPassTable(event) {
   if (event) event.preventDefault();
-  if (passConnecting) return;
+  if (passConnecting || !teacherSession) return;
   const form = event?.target;
   const connection = {
     endpoint: form ? form.elements.endpoint.value.trim() : passConnection.endpoint
@@ -113,7 +81,11 @@ async function connectPassTable(event) {
       throw new Error('Проверьте список учеников в таблице.');
     }
     passConnection = connection;
+    if (result.students.some(student => student.className.replace(/\s+/g, '').toUpperCase() !== teacherSession.teacher.className)) {
+      throw new Error('Список учеников не соответствует классу учителя.');
+    }
     passStudents = result.students;
+    P = buildTeacherPupils(passStudents);
     passConnectionReady = true;
     try {
       localStorage.setItem('school-pass-endpoint', connection.endpoint);
@@ -130,6 +102,7 @@ async function connectPassTable(event) {
 }
 
 function openExitPass(studentId) {
+  if (!teacherSession) return;
   if (!passConnectionReady) {
     $('pass-connection-status').textContent = passConnecting ? 'Дождитесь подключения к таблице.' : 'Проверьте подключение к таблице в настройках.';
     document.querySelector('.pass-settings input').focus();
@@ -162,7 +135,7 @@ function openExitPass(studentId) {
 async function createExitPass(event) {
   event.preventDefault();
   const form = event.target;
-  if (passSending || !form.reportValidity()) return;
+  if (!teacherSession || passSending || !form.reportValidity()) return;
   const pupil = passStudents.find(p => p.studentId === passPupilId);
   if (!pupil || !passConnectionReady) return;
   const exitAt = `${form.elements.exitDate.value}T${form.elements.exitTime.value}:00+03:00`;
