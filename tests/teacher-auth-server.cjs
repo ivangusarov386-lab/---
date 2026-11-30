@@ -18,7 +18,7 @@ http.createServer(async (req, res) => {
    const data = JSON.parse(body);
    if (data.test === 'reset') { api = makeApi(); result = {ok:true}; }
    else if (data.test === 'expire') { api.setNow('2026-11-27T17:00:00.000Z'); result = {ok:true}; }
-   else if (data.test === 'rows') result = {rows:api.rows, roster:api.roster};
+   else if (data.test === 'rows') result = {rows:api.rows, access:api.access};
    else result = api.request({...data, token: data.token ?? null});
   } catch (error) { result = {ok:false, error:error.message}; }
   res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify(result)); return;

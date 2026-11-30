@@ -78,22 +78,121 @@ function doPost(event) {
   }
 }
 
-function readStudents_(book) {
-  const data = getSheetData_(book, 'Ученики', ['studentId', 'studentName', 'className']);
-  const seen = new Set();
-  return data.rows.filter(row => row.some(value => value !== '')).map(row => {
-    const studentId = Number(row[data.columns.studentId]);
-    const studentName = String(row[data.columns.studentName]).trim();
-    const className = String(row[data.columns.className]).trim();
-    requirePass_(
-      Number.isSafeInteger(studentId) && studentId > 0 && !seen.has(studentId) &&
-      studentName.length > 0 && studentName.length <= 200 &&
-      className.length > 0 && className.length <= 30,
-      'Проверьте ID, ФИО и класс на листе Ученики. ID должны быть уникальными положительными числами.'
-    );
-    seen.add(studentId);
-    return { studentId: studentId, studentName: studentName, className: className };
+// All pupil data comes from this sheet. The additional studentId column is
+// metadata that travels with the row when it is sorted or a password is changed.
+function readStudents_(book, alreadyLocked) {
+  const data = getSheetData_(book, 'Доступ учеников', ['Класс', 'ФИО ученика', 'Пароль']);
+  const seenIds = new Set();
+  const seenIdentities = new Set();
+  const seenCodes = new Set();
+  let highestId = 0;
+  const students = [];
+  data.rows.forEach((row, index) => {
+    const idValue = data.columns.studentId === undefined ? '' : row[data.columns.studentId];
+    const studentId = idValue === '' ? null : Number(idValue);
+    if (studentId !== null) {
+      requirePass_(Number.isSafeInteger(studentId) && studentId > 0 && !seenIds.has(studentId),
+        'Проверьте уникальные положительные studentId на листе Доступ учеников.');
+      seenIds.add(studentId);
+      highestId = Math.max(highestId, studentId);
+    }
+    if (['Класс', 'ФИО ученика', 'Пароль'].every(field => row[data.columns[field]] === '')) return;
+    const studentName = String(row[data.columns['ФИО ученика']]).trim();
+    const className = normalizeClass_(row[data.columns['Класс']]);
+    const code = String(row[data.columns['Пароль']]).trim().toUpperCase();
+    const identity = studentRosterKey_({ studentName: studentName, className: className });
+    requirePass_(studentName && studentName.length <= 200 && className && className.length <= 30 &&
+      /^[A-Z0-9]{5}$/.test(code) && !seenCodes.has(code) && !seenIdentities.has(identity),
+      'Проверьте класс, ФИО и уникальный пятисимвольный пароль на листе Доступ учеников, строка ' + (index + 2) + '. Дубли ФИО в одном классе требуют проверки.');
+    seenCodes.add(code);
+    seenIdentities.add(identity);
+    students.push({ studentId: studentId, studentName: studentName, className: className, rowNumber: index + 2 });
   });
+  const properties = PropertiesService.getScriptProperties();
+  const sequenceKey = 'student-id-sequence:' + PASS_SPREADSHEET_ID;
+  const sequence = Number(properties.getProperty(sequenceKey) || 0);
+  requirePass_(Number.isSafeInteger(sequence) && sequence >= 0, 'Повреждён счётчик studentId. Обратитесь к администратору.');
+  const needsIds = students.some(student => student.studentId === null);
+  if (!needsIds && sequence >= highestId) {
+    return students.map(student => ({ studentId: student.studentId, studentName: student.studentName, className: student.className }));
+  }
+  if (!alreadyLocked) {
+    const lock = LockService.getScriptLock();
+    requirePass_(lock.tryLock(10000), 'Список учеников занят. Повторите загрузку.');
+    try { return readStudents_(book, true); } finally { lock.releaseLock(); }
+  }
+  let nextId = Math.max(sequence, highestId);
+  const historical = new Map();
+  if (needsIds && book.getSheetByName('Пропуска')) {
+    const passes = getSheetData_(book, 'Пропуска', PASS_FIELDS);
+    passes.rows.forEach(row => {
+      const reservedId = Number(row[passes.columns.studentId]);
+      if (Number.isSafeInteger(reservedId) && reservedId > 0) nextId = Math.max(nextId, reservedId);
+      let pass;
+      try { pass = readPassRow_(row, passes.columns); } catch (error) { return; }
+      if (!Number.isSafeInteger(pass.studentId) || pass.studentId <= 0) return;
+      const key = studentRosterKey_(pass);
+      if (!historical.has(key)) historical.set(key, new Set());
+      historical.get(key).add(pass.studentId);
+    });
+  }
+  const missing = students.filter(student => student.studentId === null);
+  // Recover historical IDs first so new rows cannot accidentally take their IDs.
+  missing.forEach(student => {
+    const candidates = historical.get(studentRosterKey_(student));
+    if (!candidates) return;
+    requirePass_(candidates.size === 1, 'Найдено несколько прежних ID ученика. Укажите нужный studentId на листе Доступ учеников, строка ' + student.rowNumber + '.');
+    const id = Array.from(candidates)[0];
+    requirePass_(!seenIds.has(id), 'Прежний ID ученика уже занят другой строкой. Проверьте studentId на листе Доступ учеников.');
+    student.studentId = id;
+    seenIds.add(id);
+  });
+  missing.forEach(student => {
+    if (student.studentId !== null) return;
+    nextId++;
+    requirePass_(Number.isSafeInteger(nextId), 'Закончился диапазон studentId. Обратитесь к администратору.');
+    student.studentId = nextId;
+  });
+  // Persist the high-water mark before writing rows. Interrupted writes leave gaps
+  // but never recycle an ID after its pupil or expired passes have been deleted.
+  properties.setProperty(sequenceKey, String(nextId));
+  if (missing.length) {
+    const idColumn = data.columns.studentId === undefined ? data.headers.length + 1 : data.columns.studentId + 1;
+    if (data.columns.studentId === undefined) {
+      data.sheet.getRange(1, idColumn).setValue('studentId');
+    }
+    missing.forEach(student => data.sheet.getRange(student.rowNumber, idColumn).setValue(student.studentId));
+    extendStudentFilter_(data.sheet, idColumn);
+    SpreadsheetApp.flush();
+    missing.forEach(student => requirePass_(
+      Number(data.sheet.getRange(student.rowNumber, idColumn).getValue()) === student.studentId,
+      'Не удалось подтвердить studentId. Повторите загрузку списка.'
+    ));
+  }
+  return students.map(student => ({ studentId: student.studentId, studentName: student.studentName, className: student.className }));
+}
+
+// Keep IDs inside the existing filter range so header-menu sorting moves the
+// complete pupil record, including the service column. Preserve filter criteria.
+function extendStudentFilter_(sheet, idColumn) {
+  const filter = sheet.getFilter();
+  if (!filter) return;
+  const range = filter.getRange();
+  if (range.getRow() !== 1 || (range.getLastColumn() >= idColumn && range.getLastRow() >= sheet.getLastRow())) return;
+  const criteria = [];
+  for (let column = range.getColumn(); column <= range.getLastColumn(); column++) {
+    const criterion = filter.getColumnFilterCriteria(column);
+    if (criterion) criteria.push([column, criterion]);
+  }
+  const height = Math.max(range.getLastRow(), sheet.getLastRow());
+  const width = Math.max(range.getLastColumn(), idColumn);
+  filter.remove();
+  const expanded = sheet.getRange(1, 1, height, width).createFilter();
+  criteria.forEach(([column, criterion]) => expanded.setColumnFilterCriteria(column, criterion));
+}
+
+function studentRosterKey_(student) {
+  return JSON.stringify([normalizeClass_(student.className), student.studentName.trim()]);
 }
 
 // Read-only demo endpoint: select by BOTH stable student ID and exact class.
@@ -169,7 +268,7 @@ function savePass_(book, input) {
   requirePass_(lock.tryLock(10000), 'Таблица занята. Повторите отправку.');
   try {
     requirePass_(passExpiration_(input) > Date.now(), 'Срок действия пропуска истёк. Выберите другое время выхода.');
-    const student = readStudents_(book).find(row => row.studentId === input.studentId);
+    const student = readStudents_(book, true).find(row => row.studentId === input.studentId);
     requirePass_(student, 'Ученик с таким ID отсутствует в таблице.');
     requirePass_(
       student.studentName === input.studentName && student.className === input.className,
@@ -464,7 +563,7 @@ function loginTeacher_(book, code) {
       cache.put(limitKey, String(failures + 1), 120);
       failPass_('Неверный код учителя.', 'INVALID_CODE');
     }
-    syncAccessStudents_(book, account.className);
+    readStudents_(book, true);
     const token = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
     const teacher = { fullName: account.fullName, className: account.className };
     cache.put('teacher-session:' + token, JSON.stringify({
@@ -492,36 +591,4 @@ function requireTeacherSession_(book, token) {
     failPass_('Доступ изменён. Введите код ещё раз.', 'UNAUTHORIZED');
   }
   return session;
-}
-
-// Preserve permanent student IDs and existing passes when importing access sheets.
-// Called while holding the script lock, so concurrent logins cannot create duplicates.
-function syncAccessStudents_(book, className) {
-  const access = getSheetData_(book, 'Доступ учеников', ['Класс', 'ФИО ученика', 'Пароль']);
-  const students = access.rows.filter(row => row.some(value => value !== '')).map(row => ({
-    className: normalizeClass_(row[access.columns['Класс']]),
-    studentName: String(row[access.columns['ФИО ученика']]).trim(),
-    code: String(row[access.columns['Пароль']]).trim().toUpperCase()
-  }));
-  const selected = students.filter(student => student.className === className);
-  requirePass_(selected.every(student => student.studentName && student.studentName.length <= 200 &&
-    /^[A-Z0-9]{5}$/.test(student.code)), 'Проверьте ФИО и пятисимвольные коды на листе Доступ учеников.');
-  let rosterSheet = book.getSheetByName('Ученики');
-  if (!rosterSheet) {
-    rosterSheet = book.insertSheet('Ученики');
-    rosterSheet.getRange(1, 1, 1, 3).setValues([['studentId', 'studentName', 'className']]);
-  }
-  const data = getSheetData_(book, 'Ученики', ['studentId', 'studentName', 'className']);
-  const roster = readStudents_(book);
-  let nextId = roster.reduce((max, student) => Math.max(max, student.studentId), 0) + 1;
-  selected.forEach(student => {
-    const existing = roster.find(row => normalizeClass_(row.className) === className && row.studentName === student.studentName);
-    if (existing) return;
-    const record = { studentId: nextId++, studentName: student.studentName, className: className };
-    data.sheet.getRange(data.sheet.getLastRow() + 1, 1, 1, data.headers.length).setValues([
-      data.headers.map(field => Object.prototype.hasOwnProperty.call(record, field) ? record[field] : '')
-    ]);
-    roster.push(record);
-  });
-  SpreadsheetApp.flush();
 }
