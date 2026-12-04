@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://school.mos.ru; form-action 'none'; base-uri 'none'">
+<title>Проверка подключения МЭШ · Кабинет</title>
+<style>
+:root{color-scheme:light;font:16px/1.5 system-ui,sans-serif;color:#142941;background:#eef3f9}
+*{box-sizing:border-box}body{margin:0}main{max-width:780px;margin:32px auto;padding:0 16px}
+header{background:linear-gradient(130deg,#365d85,#142941);color:white;padding:28px;border-radius:20px;box-shadow:0 6px 0 #c6d5e5}
+h1{font-size:clamp(23px,5vw,32px);line-height:1.2;margin:0 0 8px}h2{font-size:19px;margin:0 0 8px}
+header p{margin:0;color:#e3edf8}.card{background:white;border:1px solid #d5e1ed;border-radius:16px;margin:18px 0;padding:22px;box-shadow:0 3px 12px #1429410d}
+.step{font-size:12px;letter-spacing:.08em;text-transform:uppercase;font-weight:800;color:#386895}
+p{margin:8px 0 14px}.hint{color:#53687d;font-size:14px}
+a.button,button{display:inline-block;background:#245b91;color:white;border:0;border-radius:10px;padding:12px 17px;font:inherit;font-weight:650;cursor:pointer;text-decoration:none}
+button:disabled{opacity:.55;cursor:wait}a.button:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #ffb44d;outline-offset:3px}
+input{display:block;width:100%;margin:7px 0 14px;padding:12px;border:1px solid #adbed0;border-radius:9px;font:14px system-ui}
+label{font-weight:650}output{display:block;white-space:pre-wrap;background:#f1f5fa;border-left:4px solid #809ab5;padding:14px;margin-top:16px;border-radius:7px}
+output.ok{border-color:#328260;background:#effaf4}output.bad{border-color:#b86b37;background:#fff5ee}
+small{color:#53687d}code{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Проверка подключения МЭШ</h1><p>Отдельный тест для кабинета классного руководителя · данные учеников не показываются и не сохраняются</p></header>
+<section class="card">
+<div class="step">Шаг 1</div><h2>Откройте МЭШ</h2>
+<p>Войдите на официальном сайте под своей учётной записью учителя. Оставьте эту страницу открытой и вернитесь к ней после входа.</p>
+<a class="button" href="https://school.mos.ru/" target="_blank" rel="noopener noreferrer">Открыть официальный МЭШ ↗</a>
+<p class="hint">Эта страница не получает ваш пароль, код подтверждения или сессионный токен. Вход происходит только на сайте МЭШ.</p>
+</section>
+<section class="card">
+<div class="step">Шаг 2</div><h2>Проверьте доступ из кабинета</h2>
+<p>Адрес ниже — пробный маршрут, его точность пока не подтверждена. Если у вас есть точный URL запроса профиля учителя из карты API, вставьте его здесь без секретов, токенов и персональных параметров.</p>
+<label for="endpoint">URL запроса к school.mos.ru</label>
+<input id="endpoint" type="url" autocomplete="off" spellcheck="false" value="https://school.mos.ru/api/ej/core/teacher/v1/teacher_profiles">
+<button id="check" type="button">Проверить доступ</button>
+<output id="result" role="status" aria-live="polite">Проверка ещё не проводилась.</output>
+<p class="hint">Тест делает один запрос GET из этого браузера с обычной сессией МЭШ. Содержимое ответа не читается, не выводится и не передаётся на сервер кабинета. Успешный ответ не означает разрешения на стороннюю интеграцию.</p>
+</section>
+<section class="card"><h2>Как читать результат</h2>
+<p><strong>Ответ доступен:</strong> браузер позволил странице прочитать статус запроса. Для реальной интеграции ещё нужны разрешённый механизм, проверка прав и безопасность.</p>
+<p><strong>Ошибка браузера:</strong> наиболее вероятна блокировка межсайтового доступа или перенаправление на вход. По одному сообщению браузера точную причину определить нельзя.</p>
+<p><strong>401 / 403 / 404:</strong> ответ получен, но вход, права или пробный адрес требуют отдельной проверки.</p>
+<small>Тестируйте только под собственным аккаунтом и с данными, к которым у вас уже есть доступ в МЭШ.</small>
+</section>
+</main>
+<script>
+'use strict';
+const button=document.getElementById('check');
+const result=document.getElementById('result');
+button.addEventListener('click',async()=>{
+  let url;
+  try {
+    url=new URL(document.getElementById('endpoint').value.trim());
+    if(url.protocol!=='https:'||url.hostname!=='school.mos.ru'||url.port||!url.pathname.startsWith('/api/ej/')||url.username||url.password||url.search||url.hash) throw new Error('Укажите HTTPS-адрес API school.mos.ru без параметров и фрагмента.');
+  } catch(error) {
+    result.className='bad';result.textContent=error.message||'Некорректный адрес.';return;
+  }
+  button.disabled=true;result.className='';result.textContent='Проверяем ответ браузера…';
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),15000);
+  try {
+    const response=await fetch(url.href,{method:'GET',mode:'cors',credentials:'include',cache:'no-store',signal:controller.signal});
+    const status=response.status;
+    result.className=status>=200&&status<300?'ok':'bad';
+    result.textContent=status>=200&&status<300
+      ? 'Браузер получил ответ HTTP '+status+'. Межсайтовое чтение этого маршрута технически возможно в текущей сессии. Содержимое ответа не запрашивалось у Response.'
+      : 'Браузер получил ответ HTTP '+status+'. '+(status===401?'Сессия не принята этим маршрутом.':status===403?'Доступ запрещён для этого запроса.':status===404?'Проверьте точность пробного адреса.':'Проверьте запрос и статус входа в МЭШ.');
+  } catch(error) {
+    result.className='bad';
+    result.textContent=error.name==='AbortError'
+      ? 'Нет ответа за 15 секунд. Проверьте соединение и попробуйте ещё раз.'
+      : 'Браузер не дал прочитать ответ. Возможны CORS, перенаправление на авторизацию или сетевая ошибка. Откройте DevTools → Network для точного диагноза.';
+  } finally {clearTimeout(timer);button.disabled=false;}
+});
+</script>
+</body></html>
