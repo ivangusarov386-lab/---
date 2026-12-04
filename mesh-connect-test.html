@@ -36,9 +36,9 @@ small{color:#53687d}code{overflow-wrap:anywhere}
 </section>
 <section class="card">
 <div class="step">Шаг 2</div><h2>Проверьте доступ из кабинета</h2>
-<p>Адрес ниже — пробный маршрут, его точность пока не подтверждена. Если у вас есть точный URL запроса профиля учителя из карты API, вставьте его здесь без секретов, токенов и персональных параметров.</p>
+<p>В исследовательской ветке маршрут профиля учителя содержит ID: <code>/api/ej/core/teacher/v1/teacher_profiles/{profile_id}</code>. Ранее указанного здесь адреса без ID в карте наблюдений нет. Этот тест с GitHub Pages не подтверждает доступность API из расширения; для точной диагностики нужны штатные запросы МЭШ и проверка в браузере на компьютере.</p><p class="hint">Вставляйте URL только если можете сделать это без секретов, токенов и персональных параметров. Проверка не требуется для дальнейшего исследования маршрутов.</p>
 <label for="endpoint">URL запроса к school.mos.ru</label>
-<input id="endpoint" type="url" autocomplete="off" spellcheck="false" value="https://school.mos.ru/api/ej/core/teacher/v1/teacher_profiles">
+<input id="endpoint" type="url" autocomplete="off" spellcheck="false" placeholder="https://school.mos.ru/api/ej/…">
 <button id="check" type="button">Проверить доступ</button>
 <output id="result" role="status" aria-live="polite">Проверка ещё не проводилась.</output>
 <p class="hint">Тест делает один запрос GET из этого браузера с обычной сессией МЭШ. Содержимое ответа не читается, не выводится и не передаётся на сервер кабинета. Успешный ответ не означает разрешения на стороннюю интеграцию.</p>
