@@ -27,8 +27,11 @@ small{color:#53687d}code{overflow-wrap:anywhere}
 <header><h1>Проверка подключения МЭШ</h1><p>Отдельный тест для кабинета классного руководителя · данные учеников не показываются и не сохраняются</p></header>
 <section class="card">
 <div class="step">Шаг 1</div><h2>Откройте МЭШ</h2>
-<p>Войдите на официальном сайте под своей учётной записью учителя. Оставьте эту страницу открытой и вернитесь к ней после входа.</p>
+<p>Войдите на официальном сайте под своей учётной записью учителя. Для проверки вернитесь на эту страницу в том же браузере.</p>
 <a class="button" href="https://school.mos.ru/" target="_blank" rel="noopener noreferrer">Открыть официальный МЭШ ↗</a>
+<p class="hint">На iPhone МЭШ может открыться в отдельном встроенном окне. Его крестик закрывает всё окно, а не возвращает к тесту. Перед входом скопируйте адрес теста. Если страница пропала, откройте скопированный адрес в Safari; МЭШ откройте в другой вкладке Safari и после входа переключитесь обратно к тесту.</p>
+<button id="copy-test-link" type="button">Скопировать адрес теста</button>
+<p id="copy-test-status" class="hint" role="status" aria-live="polite"></p>
 <p class="hint">Эта страница не получает ваш пароль, код подтверждения или сессионный токен. Вход происходит только на сайте МЭШ.</p>
 </section>
 <section class="card">
@@ -49,6 +52,15 @@ small{color:#53687d}code{overflow-wrap:anywhere}
 </main>
 <script>
 'use strict';
+document.getElementById('copy-test-link').addEventListener('click',async()=>{
+  const status=document.getElementById('copy-test-status');
+  try {
+    await navigator.clipboard.writeText(location.href);
+    status.textContent='Адрес теста скопирован. После входа в МЭШ откройте его в Safari.';
+  } catch {
+    status.textContent='Не удалось скопировать автоматически. Скопируйте адрес этой страницы из адресной строки браузера.';
+  }
+});
 const button=document.getElementById('check');
 const result=document.getElementById('result');
 button.addEventListener('click',async()=>{
